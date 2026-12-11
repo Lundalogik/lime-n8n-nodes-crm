@@ -55,7 +55,7 @@
 		"@types/jest": "^30.0.0",
 		"eslint": "9.32.0",
 		"jest": "^30.3.0",
-		"knip": "^5.88.1",
+		"knip": "^6.53.0",
 		"prettier": "3.10.2",
 		"semantic-release": "^25.0.9",
 		"ts-jest": "^29.4.6",
