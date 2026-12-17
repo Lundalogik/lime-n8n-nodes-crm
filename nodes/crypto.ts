@@ -314,13 +314,14 @@ function verifyV2(
 	// signed timestamp leaves the freshness window, not for a fixed time after
 	// receipt, so it is remembered for as long as the delivery would verify.
 	const replayCache = options.replayCache ?? deliveryReplayCache;
-	if (replayCache.has(deliveryId, nowSeconds * 1000)) {
+	const nowMs = nowSeconds * 1000;
+	if (replayCache.has(deliveryId, nowMs)) {
 		throw new NodeOperationError(
 			node,
 			`Webhook authentication failed, delivery ${deliveryId} was already processed`,
 		);
 	}
-	replayCache.add(deliveryId, (timestampSeconds + windowSeconds) * 1000, nowSeconds * 1000);
+	replayCache.add(deliveryId, (timestampSeconds + windowSeconds) * 1000, nowMs);
 }
 
 /**
