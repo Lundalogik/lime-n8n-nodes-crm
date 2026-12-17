@@ -22,8 +22,8 @@ export const SIGNATURE_VERSION_V2: SignatureVersion = 'v2';
  */
 export const DELIVERY_FRESHNESS_WINDOW_SECONDS = 300;
 
-const V1_SIGNATURE_PREFIX = 'sha256=';
-const V2_SIGNATURE_PREFIX = 'v2=';
+const SIGNATURE_PREFIX_V1 = 'sha256=';
+const SIGNATURE_PREFIX_V2 = 'v2=';
 
 /**
  * @param key - The secret
@@ -34,7 +34,7 @@ const V2_SIGNATURE_PREFIX = 'v2=';
  * @group Utils
  */
 function generateHmac(key: string, data: Buffer): string {
-	return V1_SIGNATURE_PREFIX + createHmac('sha256', key).update(data).digest('hex');
+	return SIGNATURE_PREFIX_V1 + createHmac('sha256', key).update(data).digest('hex');
 }
 
 /**
@@ -56,7 +56,7 @@ function generateHmacV2(
 ): string {
 	const bodyHash = createHash('sha256').update(rawBody).digest('hex');
 	const signingBase = `v2:${deliveryId}:${timestamp}:${bodyHash}`;
-	return V2_SIGNATURE_PREFIX + createHmac('sha256', key).update(signingBase).digest('hex');
+	return SIGNATURE_PREFIX_V2 + createHmac('sha256', key).update(signingBase).digest('hex');
 }
 
 /**
@@ -203,10 +203,10 @@ export interface VerifyDeliveryOptions {
  * @group Utils
  */
 function signatureVersionOf(signature: string): SignatureVersion | undefined {
-	if (signature.startsWith(V2_SIGNATURE_PREFIX)) {
+	if (signature.startsWith(SIGNATURE_PREFIX_V2)) {
 		return SIGNATURE_VERSION_V2;
 	}
-	if (signature.startsWith(V1_SIGNATURE_PREFIX)) {
+	if (signature.startsWith(SIGNATURE_PREFIX_V1)) {
 		return SIGNATURE_VERSION_V1;
 	}
 	return undefined;
