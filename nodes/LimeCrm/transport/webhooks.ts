@@ -14,7 +14,7 @@ import { SIGNATURE_VERSION_V1, SIGNATURE_VERSION_V2, SignatureVersion } from '..
  *
  * @internal
  */
-const SUBSCRIPTION_URL = 'api/v1/subscription/';
+const SUBSCRIPTION_URL_V1 = 'api/v1/subscription/';
 const SUBSCRIPTION_URL_V2 = 'api/v2/subscription/';
 
 /**
@@ -24,7 +24,7 @@ const SUBSCRIPTION_URL_V2 = 'api/v2/subscription/';
  * @internal
  */
 function subscriptionUrl(version: SignatureVersion): string {
-	return version === SIGNATURE_VERSION_V2 ? SUBSCRIPTION_URL_V2 : SUBSCRIPTION_URL;
+	return version === SIGNATURE_VERSION_V2 ? SUBSCRIPTION_URL_V2 : SUBSCRIPTION_URL_V1;
 }
 
 /**
@@ -116,7 +116,7 @@ export async function listSubscriptionsWithExistingData(
 ): Promise<APIResponse<ApiResponseWebhook[]>> {
 	return await callLimeApi(nodeContext, {
 		method: 'GET',
-		url: SUBSCRIPTION_URL,
+		url: SUBSCRIPTION_URL_V1,
 		requestOptions: {
 			qs: {
 				events: webhook.events.join(','),
@@ -176,7 +176,7 @@ export async function createSubscription(
 		version = SIGNATURE_VERSION_V1;
 		response = await callLimeApi(nodeContext, {
 			method: 'POST',
-			url: SUBSCRIPTION_URL,
+			url: SUBSCRIPTION_URL_V1,
 			requestOptions,
 		});
 	}
