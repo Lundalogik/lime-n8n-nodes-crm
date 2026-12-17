@@ -1,26 +1,71 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { NodeOperationError, INode } from 'n8n-workflow';
 
 /**
- * Generate an HMAC SHA-256 hash for the given data using the provided key.
+ * How a Lime delivery is signed. Version 1 signs the body. Version 2 signs
+ * the delivery id, the delivery timestamp and a hash of the body.
  *
- * @param key - The secret key used to generate the HMAC
- * @param data - The data to hash
- * @returns The generated HMAC string in the format `sha256=<digest>`.
+ * @public
+ * @group Utils
+ */
+export type SignatureVersion = 'v1' | 'v2';
+
+export const SIGNATURE_VERSION_V1: SignatureVersion = 'v1';
+export const SIGNATURE_VERSION_V2: SignatureVersion = 'v2';
+
+/**
+ * A version 2 delivery older than this is rejected. Lime retries with the
+ * timestamp of the first attempt, so late retries are rejected as well.
+ *
+ * @public
+ * @group Utils
+ */
+export const DELIVERY_FRESHNESS_WINDOW_SECONDS = 300;
+
+const SIGNATURE_PREFIX_V1 = 'sha256=';
+const SIGNATURE_PREFIX_V2 = 'v2=';
+
+/**
+ * @param key - The secret
+ * @param data - The signed data
+ * @returns The version 1 signature, `sha256=<hex>`
  *
  * @internal
  * @group Utils
  */
 function generateHmac(key: string, data: Buffer): string {
-	return 'sha256=' + createHmac('sha256', key).update(data).digest('hex');
+	return SIGNATURE_PREFIX_V1 + createHmac('sha256', key).update(data).digest('hex');
 }
 
 /**
- * Compare two HMAC strings in constant time so the response time does not
- * reveal how many leading characters of a forged signature were correct.
+ * @param key - The secret
+ * @param deliveryId - The `X-Lime-Delivery-Id` header
+ * @param timestamp - The `X-Lime-Delivery-Timestamp` header, unix seconds
+ * @param rawBody - The raw request body
+ * @returns The version 2 signature, `v2=<hex>` over
+ * `v2:<delivery id>:<timestamp>:<sha256 hex of the body>`
  *
- * `timingSafeEqual` throws on buffers of different length, so the length
- * check comes first and a mismatch is reported as `false`.
+ * @internal
+ * @group Utils
+ */
+function generateHmacV2(
+	key: string,
+	deliveryId: string,
+	timestamp: number,
+	rawBody: Buffer,
+): string {
+	const bodyHash = createHash('sha256').update(rawBody).digest('hex');
+	const signingBase = `v2:${deliveryId}:${timestamp}:${bodyHash}`;
+	return SIGNATURE_PREFIX_V2 + createHmac('sha256', key).update(signingBase).digest('hex');
+}
+
+/**
+ * Constant time comparison. The length check comes first because
+ * `timingSafeEqual` requires equal lengths; a signature's length is public.
+ *
+ * @param expected - The signature computed from the secret
+ * @param actual - The signature received with the request
+ * @returns `true` if both are equal
  *
  * @internal
  * @group Utils
@@ -35,13 +80,12 @@ function hmacEquals(expected: string, actual: string): boolean {
 }
 
 /**
- * Verify that a given HMAC matches the expected value for the provided data and key.
+ * Verify that a version 1 signature matches the given data and secret.
  *
- * @param key - The secret key used to generate the HMAC
- * @param data - The data to verify against
- * @param comparedHmac - The HMAC value to compare with
- *
- * @returns `true` if the HMAC matches, otherwise `false`.
+ * @param key - The secret
+ * @param data - The signed data
+ * @param comparedHmac - The received version 1 signature
+ * @returns `true` if the signature matches the data
  *
  * @public
  * @group Utils
@@ -51,20 +95,247 @@ export function verifyHmac(key: string, data: Buffer, comparedHmac: string): boo
 }
 
 /**
- * Verifies the integrity and authenticity of a webhook request by validating
- * the `limeSignature` against the HMAC generated using the `webhookSecret` and the request `data`.
+ * Remembers verified version 2 delivery ids until they can no longer pass
+ * the freshness check, so a delivery sent again is not processed twice. Lime
+ * retries with the same id, so a retry of a processed delivery is dropped as
+ * well.
  *
- * Throws an error if:
- * - Both `webhookSecret` and `limeSignature` are missing.
- * - `webhookSecret` is missing while `limeSignature` is present.
- * - `limeSignature` is missing while `webhookSecret` is present.
- * - The `limeSignature` does not match the HMAC generated using the `webhookSecret`.
+ * The cache has no size limit, because dropping an id that has not expired
+ * would let that delivery be replayed. Only verified deliveries are added
+ * and each one expires, so the size follows the rate of real deliveries.
  *
- * @param node - The node where the verification is performed.
- * @param limeSignature - The signature included in the webhook request that needs to be verified.
- * @param webhookSecret - The secret key used to verify the signature of the webhook request.
- * @param data - The raw payload of the webhook request used for signature verification.
- * @throws {NodeOperationError} If verification of the request fails due to missing or invalid authentication data.
+ * Lives in the memory of one n8n process; in queue mode every worker has
+ * its own.
+ *
+ * @public
+ * @group Utils
+ */
+export class DeliveryReplayCache {
+	private readonly expiresAt = new Map<string, number>();
+
+	/**
+	 * @param deliveryId - The `X-Lime-Delivery-Id` of the delivery
+	 * @param nowMs - The current time in milliseconds
+	 * @returns `true` if the id is still remembered
+	 */
+	has(deliveryId: string, nowMs: number = Date.now()): boolean {
+		const expiresAt = this.expiresAt.get(deliveryId);
+		return expiresAt !== undefined && expiresAt >= nowMs;
+	}
+
+	/**
+	 * @param deliveryId - The `X-Lime-Delivery-Id` of the delivery
+	 * @param expiresAtMs - The last millisecond the id is remembered at
+	 * @param nowMs - The current time in milliseconds
+	 */
+	add(deliveryId: string, expiresAtMs: number, nowMs: number = Date.now()): void {
+		this.removeExpired(nowMs);
+		this.expiresAt.set(deliveryId, expiresAtMs);
+	}
+
+	get size(): number {
+		return this.expiresAt.size;
+	}
+
+	/**
+	 * Remove the ids whose expiry has passed. The ids that have not expired
+	 * are kept.
+	 *
+	 * @param nowMs - The current time in milliseconds
+	 */
+	private removeExpired(nowMs: number): void {
+		for (const [deliveryId, expiresAt] of this.expiresAt) {
+			if (expiresAt < nowMs) {
+				this.expiresAt.delete(deliveryId);
+			}
+		}
+	}
+}
+
+/**
+ * The replay cache shared by the trigger nodes of this process.
+ *
+ * @public
+ * @group Utils
+ */
+export const deliveryReplayCache = new DeliveryReplayCache();
+
+/**
+ * The headers of a delivery that take part in verification:
+ * `X-Lime-Signature`, `X-Lime-Delivery-Id` and `X-Lime-Delivery-Timestamp`.
+ *
+ * @public
+ * @group Utils
+ */
+export interface DeliveryHeaders {
+	signature?: string;
+	deliveryId?: string;
+	timestamp?: string;
+}
+
+/**
+ * Options of {@link verifyDelivery}.
+ *
+ * @property expectedVersion - The version the subscription was created with.
+ * A delivery signed with another version is rejected, so a captured version
+ * 1 delivery cannot be replayed to a version 2 subscription.
+ * @property replayCache - Where verified version 2 delivery ids are kept
+ * @property nowSeconds - The current unix time, for tests
+ * @property freshnessWindowSeconds - How old a version 2 delivery may be
+ *
+ * @public
+ * @group Utils
+ */
+export interface VerifyDeliveryOptions {
+	expectedVersion: SignatureVersion;
+	replayCache?: DeliveryReplayCache;
+	nowSeconds?: () => number;
+	freshnessWindowSeconds?: number;
+}
+
+/**
+ * Read the signature version from the prefix of a signature.
+ *
+ * @param signature - The `X-Lime-Signature` header
+ * @returns The version from the prefix, or `undefined` for an unknown one
+ *
+ * @internal
+ * @group Utils
+ */
+function signatureVersionOf(signature: string): SignatureVersion | undefined {
+	if (signature.startsWith(SIGNATURE_PREFIX_V2)) {
+		return SIGNATURE_VERSION_V2;
+	}
+	if (signature.startsWith(SIGNATURE_PREFIX_V1)) {
+		return SIGNATURE_VERSION_V1;
+	}
+	return undefined;
+}
+
+/**
+ * Verifies a delivery from Lime against the given secrets. More than one
+ * secret can be given so that deliveries signed with the previous secret
+ * are accepted while a rotated secret is rolled out.
+ *
+ * @param node - The node the delivery belongs to, for error reporting
+ * @param headers - The {@link DeliveryHeaders} of the request
+ * @param secrets - The secrets to verify against, the current one first
+ * @param rawBody - The raw request body, as it was signed
+ * @param options - {@link VerifyDeliveryOptions}
+ *
+ * @throws {NodeOperationError} when the signature is missing, has an unknown
+ * format or another version than expected, matches no secret, or, for
+ * version 2, when the id or timestamp is missing, the delivery is outside
+ * the freshness window or was already processed
+ *
+ * @public
+ * @group Utils
+ */
+export function verifyDelivery(
+	node: INode,
+	headers: DeliveryHeaders,
+	secrets: string[],
+	rawBody: Buffer,
+	options: VerifyDeliveryOptions,
+): void {
+	const { signature } = headers;
+	if (!signature) {
+		throw new NodeOperationError(
+			node,
+			'Webhook authentication failed, signature key is missing while secret is present!',
+		);
+	}
+
+	const version = signatureVersionOf(signature);
+	if (version === undefined) {
+		throw new NodeOperationError(node, 'Webhook authentication failed, unknown signature format');
+	}
+	if (version !== options.expectedVersion) {
+		throw new NodeOperationError(
+			node,
+			`Webhook authentication failed, expected a ${options.expectedVersion} signature but received ${version}`,
+		);
+	}
+
+	if (version === SIGNATURE_VERSION_V1) {
+		verifyV1(node, signature, secrets, rawBody);
+		return;
+	}
+	verifyV2(node, headers, secrets, rawBody, options);
+}
+
+function verifyV1(node: INode, signature: string, secrets: string[], rawBody: Buffer): void {
+	const matches = secrets.some((secret) => hmacEquals(generateHmac(secret, rawBody), signature));
+	if (!matches) {
+		throw new NodeOperationError(node, 'Webhook authentication failed, signatures do not match');
+	}
+}
+
+function verifyV2(
+	node: INode,
+	headers: DeliveryHeaders,
+	secrets: string[],
+	rawBody: Buffer,
+	options: VerifyDeliveryOptions,
+): void {
+	const { signature, deliveryId, timestamp } = headers;
+	if (!deliveryId || !timestamp) {
+		throw new NodeOperationError(
+			node,
+			'Webhook authentication failed, delivery id or timestamp header is missing',
+		);
+	}
+	const timestampSeconds = Number(timestamp);
+	if (!Number.isInteger(timestampSeconds)) {
+		throw new NodeOperationError(
+			node,
+			'Webhook authentication failed, delivery timestamp is not a unix timestamp',
+		);
+	}
+
+	const windowSeconds = options.freshnessWindowSeconds ?? DELIVERY_FRESHNESS_WINDOW_SECONDS;
+	const nowSeconds = options.nowSeconds?.() ?? Math.floor(Date.now() / 1000);
+	if (Math.abs(nowSeconds - timestampSeconds) > windowSeconds) {
+		throw new NodeOperationError(
+			node,
+			`Webhook authentication failed, delivery timestamp is outside the ${windowSeconds}s freshness window`,
+		);
+	}
+
+	const matches = secrets.some((secret) =>
+		hmacEquals(generateHmacV2(secret, deliveryId, timestampSeconds, rawBody), signature as string),
+	);
+	if (!matches) {
+		throw new NodeOperationError(node, 'Webhook authentication failed, signatures do not match');
+	}
+
+	// Only verified deliveries are remembered, so the cache cannot be filled
+	// with ids of deliveries that are still to come. The id is kept until the
+	// signed timestamp leaves the freshness window, not for a fixed time after
+	// receipt, so it is remembered for as long as the delivery would verify.
+	const replayCache = options.replayCache ?? deliveryReplayCache;
+	const nowMs = nowSeconds * 1000;
+	if (replayCache.has(deliveryId, nowMs)) {
+		throw new NodeOperationError(
+			node,
+			`Webhook authentication failed, delivery ${deliveryId} was already processed`,
+		);
+	}
+	replayCache.add(deliveryId, (timestampSeconds + windowSeconds) * 1000, nowMs);
+}
+
+/**
+ * Verifies a version 1 request.
+ *
+ * @param node - The node the request belongs to
+ * @param limeSignature - The `X-Lime-Signature` header, as `sha256=<hex>`
+ * @param webhookSecret - The secret
+ * @param data - The raw payload that was signed
+ *
+ * @throws {NodeOperationError} when the signature is missing or does not match
+ *
+ * @public
+ * @group Utils
  */
 export const verifyRequest = (
 	node: INode,
@@ -72,15 +343,7 @@ export const verifyRequest = (
 	webhookSecret: string,
 	data: Buffer,
 ): void => {
-	if (!limeSignature) {
-		throw new NodeOperationError(
-			node,
-			'Webhook authentication failed, signature key is missing while secret is present!',
-		);
-	}
-
-	const expectedHmac = generateHmac(webhookSecret, data);
-	if (!hmacEquals(expectedHmac, limeSignature)) {
-		throw new NodeOperationError(node, 'Webhook authentication failed, signatures do not match');
-	}
+	verifyDelivery(node, { signature: limeSignature }, [webhookSecret], data, {
+		expectedVersion: SIGNATURE_VERSION_V1,
+	});
 };
