@@ -211,6 +211,46 @@ describe('verifyDelivery', () => {
 			);
 		});
 
+		it('rejects a replay at the edge of the freshness window', () => {
+			const headers = { signature: v2Signature, deliveryId, timestamp: String(timestamp) };
+			const replayCache = new DeliveryReplayCache();
+
+			verifyDelivery(node, headers, [secret], rawBody, v2Options({ replayCache }));
+
+			expect(() =>
+				verifyDelivery(
+					node,
+					headers,
+					[secret],
+					rawBody,
+					v2Options({ replayCache, nowSeconds: () => timestamp + 300 }),
+				),
+			).toThrow(`Webhook authentication failed, delivery ${deliveryId} was already processed`);
+		});
+
+		it('rejects a replay of a delivery with a timestamp ahead of the clock', () => {
+			const headers = { signature: v2Signature, deliveryId, timestamp: String(timestamp) };
+			const replayCache = new DeliveryReplayCache();
+
+			verifyDelivery(
+				node,
+				headers,
+				[secret],
+				rawBody,
+				v2Options({ replayCache, nowSeconds: () => timestamp - 60 }),
+			);
+
+			expect(() =>
+				verifyDelivery(
+					node,
+					headers,
+					[secret],
+					rawBody,
+					v2Options({ replayCache, nowSeconds: () => timestamp + 241 }),
+				),
+			).toThrow(`Webhook authentication failed, delivery ${deliveryId} was already processed`);
+		});
+
 		it('does not remember a delivery that failed verification', () => {
 			const options = v2Options();
 			const forged = {
@@ -279,23 +319,31 @@ describe('verifyDelivery', () => {
 });
 
 describe('DeliveryReplayCache', () => {
-	it('forgets a delivery id once its window has passed', () => {
+	it('remembers a delivery id up to and including its expiry', () => {
 		const cache = new DeliveryReplayCache();
-		cache.add('a', 300, 0);
+		cache.add('a', 300_000, 0);
 
-		expect(cache.has('a', 299_000)).toBe(true);
-		expect(cache.has('a', 300_000)).toBe(false);
+		expect(cache.has('a', 300_000)).toBe(true);
+		expect(cache.has('a', 300_001)).toBe(false);
 	});
 
-	it('drops the oldest ids when it is full', () => {
-		const cache = new DeliveryReplayCache(2);
-		cache.add('a', 300, 0);
-		cache.add('b', 300, 1);
-		cache.add('c', 300, 2);
+	it('removes only the expired ids when one is added', () => {
+		const cache = new DeliveryReplayCache();
+		cache.add('a', 100, 0);
+		cache.add('b', 300, 0);
+		cache.add('c', 400, 200);
 
-		expect(cache.has('a', 3)).toBe(false);
-		expect(cache.has('b', 3)).toBe(true);
-		expect(cache.has('c', 3)).toBe(true);
 		expect(cache.size).toBe(2);
+		expect(cache.has('b', 200)).toBe(true);
+		expect(cache.has('c', 200)).toBe(true);
+	});
+
+	it('keeps every id that has not expired, however many there are', () => {
+		const cache = new DeliveryReplayCache();
+		for (let i = 0; i <= 10_000; i++) {
+			cache.add(`id-${i}`, 300_000, 0);
+		}
+
+		expect(cache.has('id-0', 1)).toBe(true);
 	});
 });

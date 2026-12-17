@@ -80,6 +80,8 @@ function hmacEquals(expected: string, actual: string): boolean {
 }
 
 /**
+ * Verify that a version 1 signature matches the given data and secret.
+ *
  * @param key - The secret
  * @param data - The signed data
  * @param comparedHmac - The received version 1 signature
@@ -93,9 +95,14 @@ export function verifyHmac(key: string, data: Buffer, comparedHmac: string): boo
 }
 
 /**
- * Remembers verified version 2 delivery ids for the freshness window, so a
- * delivery sent again inside the window is not processed twice. Lime retries
- * with the same id, so a retry of a processed delivery is dropped as well.
+ * Remembers verified version 2 delivery ids until they can no longer pass
+ * the freshness check, so a delivery sent again is not processed twice. Lime
+ * retries with the same id, so a retry of a processed delivery is dropped as
+ * well.
+ *
+ * The cache has no size limit, because dropping an id that has not expired
+ * would let that delivery be replayed. Only verified deliveries are added
+ * and each one expires, so the size follows the rate of real deliveries.
  *
  * Lives in the memory of one n8n process; in queue mode every worker has
  * its own.
@@ -106,8 +113,6 @@ export function verifyHmac(key: string, data: Buffer, comparedHmac: string): boo
 export class DeliveryReplayCache {
 	private readonly expiresAt = new Map<string, number>();
 
-	constructor(private readonly maxSize = 10_000) {}
-
 	/**
 	 * @param deliveryId - The `X-Lime-Delivery-Id` of the delivery
 	 * @param nowMs - The current time in milliseconds
@@ -115,33 +120,34 @@ export class DeliveryReplayCache {
 	 */
 	has(deliveryId: string, nowMs: number = Date.now()): boolean {
 		const expiresAt = this.expiresAt.get(deliveryId);
-		return expiresAt !== undefined && expiresAt > nowMs;
+		return expiresAt !== undefined && expiresAt >= nowMs;
 	}
 
 	/**
 	 * @param deliveryId - The `X-Lime-Delivery-Id` of the delivery
-	 * @param ttlSeconds - How long to remember it
+	 * @param expiresAtMs - The last millisecond the id is remembered at
 	 * @param nowMs - The current time in milliseconds
 	 */
-	add(deliveryId: string, ttlSeconds: number, nowMs: number = Date.now()): void {
-		this.evict(nowMs);
-		this.expiresAt.set(deliveryId, nowMs + ttlSeconds * 1000);
+	add(deliveryId: string, expiresAtMs: number, nowMs: number = Date.now()): void {
+		this.removeExpired(nowMs);
+		this.expiresAt.set(deliveryId, expiresAtMs);
 	}
 
 	get size(): number {
 		return this.expiresAt.size;
 	}
 
-	private evict(nowMs: number): void {
+	/**
+	 * Remove the ids whose expiry has passed. The ids that have not expired
+	 * are kept.
+	 *
+	 * @param nowMs - The current time in milliseconds
+	 */
+	private removeExpired(nowMs: number): void {
 		for (const [deliveryId, expiresAt] of this.expiresAt) {
-			if (expiresAt <= nowMs) {
+			if (expiresAt < nowMs) {
 				this.expiresAt.delete(deliveryId);
 			}
-		}
-		// Map iterates in insertion order, so the first key is the oldest
-		while (this.expiresAt.size >= this.maxSize) {
-			const oldest = this.expiresAt.keys().next().value as string;
-			this.expiresAt.delete(oldest);
 		}
 	}
 }
@@ -168,6 +174,8 @@ export interface DeliveryHeaders {
 }
 
 /**
+ * Options of {@link verifyDelivery}.
+ *
  * @property expectedVersion - The version the subscription was created with.
  * A delivery signed with another version is rejected, so a captured version
  * 1 delivery cannot be replayed to a version 2 subscription.
@@ -186,6 +194,8 @@ export interface VerifyDeliveryOptions {
 }
 
 /**
+ * Read the signature version from the prefix of a signature.
+ *
  * @param signature - The `X-Lime-Signature` header
  * @returns The version from the prefix, or `undefined` for an unknown one
  *
@@ -300,7 +310,9 @@ function verifyV2(
 	}
 
 	// Only verified deliveries are remembered, so the cache cannot be filled
-	// with ids of deliveries that are still to come
+	// with ids of deliveries that are still to come. The id is kept until the
+	// signed timestamp leaves the freshness window, not for a fixed time after
+	// receipt, so it is remembered for as long as the delivery would verify.
 	const replayCache = options.replayCache ?? deliveryReplayCache;
 	if (replayCache.has(deliveryId, nowSeconds * 1000)) {
 		throw new NodeOperationError(
@@ -308,7 +320,7 @@ function verifyV2(
 			`Webhook authentication failed, delivery ${deliveryId} was already processed`,
 		);
 	}
-	replayCache.add(deliveryId, windowSeconds, nowSeconds * 1000);
+	replayCache.add(deliveryId, (timestampSeconds + windowSeconds) * 1000, nowSeconds * 1000);
 }
 
 /**
