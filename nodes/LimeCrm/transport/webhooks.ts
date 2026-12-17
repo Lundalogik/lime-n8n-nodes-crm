@@ -30,6 +30,11 @@ function subscriptionUrl(version: SignatureVersion): string {
 /**
  * Subscription as returned by the Lime CRM webhooks API.
  *
+ * @property id - Unique identifier of the subscription
+ * @property name - Name of the subscription
+ * @property enabled - Whether the subscription is currently enabled
+ * @property events - List of events the subscription is listening for
+ * @property target_url - Target URL for the webhook
  * @property signature_version - Absent from servers that only know version 1
  *
  * @public
@@ -77,6 +82,8 @@ function isNotFound(error: NodeApiError | WorkflowErrorContext): boolean {
  * @param webhookId - The id of the subscription
  * @param version - The signature version of the subscription
  *
+ * @returns The subscription from Lime CRM.
+ *
  * @public
  * @group Transport
  */
@@ -97,6 +104,8 @@ export async function getSubscription(
  *
  * @param nodeContext - The n8n execution context
  * @param webhook - The webhook to look for
+ *
+ * @returns The matching subscriptions from Lime CRM.
  *
  * @public
  * @group Transport
@@ -128,6 +137,8 @@ export async function listSubscriptionsWithExistingData(
  *
  * @param nodeContext - The n8n execution context
  * @param webhook - The webhook to register
+ *
+ * @returns The created subscription with its `signatureVersion`.
  *
  * @public
  * @group Transport
@@ -187,6 +198,8 @@ export async function createSubscription(
  * @param nodeContext - The n8n execution context
  * @param webhookId - The id of the subscription
  * @param version - The signature version of the subscription
+ *
+ * @returns Response indicating success or failure of the deletion.
  *
  * @public
  * @group Transport

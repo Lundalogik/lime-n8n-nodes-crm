@@ -231,7 +231,7 @@ describe('LimeCrmTrigger webhook secret handling', () => {
 			['v2', 'api/v2/subscription/sub-1/'],
 			['v1', 'api/v1/subscription/sub-1/'],
 		])(
-			'deletes a %s subscription through its own API version and forgets it',
+			'deletes a %s subscription through its own API version and clears the static data',
 			async (signatureVersion, expectedUrl) => {
 				const staticData: Record<string, unknown> = { webhookId: 'sub-1', signatureVersion };
 				const httpRequestWithAuthentication = jest.fn().mockResolvedValue(undefined);
