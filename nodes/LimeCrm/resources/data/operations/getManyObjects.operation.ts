@@ -39,25 +39,43 @@ const MAX_BATCHSIZE = 50000;
  *
  * @remarks
  * This is used to define which properties are included in the API response.
- * The keys of the `object` correspond to property names of the entity,
- * and the values are initialized as empty strings.
+ * The keys of the `object` correspond to property names of the entity. A value is
+ * an empty string (or `null`) to return the property as is, or an object that renames
+ * it through `_alias` or picks properties of a related object.
  *
  * @example
  * {
  *   object: {
  *     _id: '',
- *     name: '',
- *     phone: ''
+ *     name: { _alias: 'fullname' },
+ *     company: { name: '' }
  *   }
  * }
  *
  * @internal
  */
 interface ResponseFormat {
-	object: {
-		[key: string]: string;
-	};
+	object: ResponseFormatObject;
 }
+
+/**
+ * The properties to return for an object, or for a related object, in a response format.
+ *
+ * @property _alias - The name to return the property under, instead of its own name
+ *
+ * @internal
+ */
+interface ResponseFormatObject {
+	_alias?: string;
+	[key: string]: ResponseFormatValue | undefined;
+}
+
+/**
+ * The value of a property in a response format.
+ *
+ * @internal
+ */
+type ResponseFormatValue = string | null | ResponseFormatObject;
 
 /**
  * Defines a collection of properties to order query results by.
@@ -571,7 +589,7 @@ function getIdPaging(
 		return null;
 	}
 
-	const id: unknown = responseFormat.object._id;
+	const id = responseFormat.object._id;
 	if (id !== null && typeof id === 'object') {
 		return null;
 	}
@@ -595,10 +613,8 @@ function getIdPaging(
  *
  * @internal
  */
-function isAliasedTo(value: unknown, name: string): boolean {
-	return (
-		value !== null && typeof value === 'object' && (value as { _alias?: unknown })._alias === name
-	);
+function isAliasedTo(value: ResponseFormatValue | undefined, name: string): boolean {
+	return value !== null && typeof value === 'object' && value._alias === name;
 }
 
 /**
@@ -611,7 +627,11 @@ function isAliasedTo(value: unknown, name: string): boolean {
  *
  * @internal
  */
-function addIdCondition(filter: object, op: IdPaging['op'], id: unknown): object {
+function addIdCondition(
+	filter: object,
+	op: IdPaging['op'],
+	id: IncludedProperties[string],
+): object {
 	const condition = { key: '_id', op, exp: id };
 	if (!filter || Object.keys(filter).length === 0) {
 		return condition;
@@ -659,7 +679,7 @@ async function fetchLimeObjects(
 
 	let fetched = 0;
 	let currentOffset = offset;
-	let lastId: unknown = undefined;
+	let lastId: IncludedProperties[string] | undefined = undefined;
 
 	while (fetched < targetLimit) {
 		const currentLimit =
